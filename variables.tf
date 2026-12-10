@@ -40,7 +40,7 @@ variable "aws_public_subnets" {
 
 variable "ami_id" {
   type        = string
-  default     = "ami-0dfb37a96b613c174"
+  default     = "ami-08b291e5d88fcf465"
   description = "AMI ID for EC2 instances (Amazon Linux 2023 ARM64)"
 }
 
@@ -95,15 +95,19 @@ variable "tidb_count" {
 
 ## tags
 
+variable "owner_email" {
+  type        = string
+  description = "Owner email used for the Owner tag and AWS SSM access control (set in terraform.tfvars)"
+}
+
 variable "tags" {
   type = map(string)
   default = {
-    "Owner"        = "zhigang.du@pingcap.com"
     "Project"      = "Super Studio"
     "Environment"  = "test"
     "auto-cleanup" = "exclude"
   }
-  description = "The tags to be added to the resources"
+  description = "The tags to be added to the resources (Owner is merged automatically from var.owner_email)"
 }
 
 ## bastion allow ssh from
@@ -116,4 +120,17 @@ variable "bastion_allow_ssh_from" {
 variable "tidb_lb_allow_from" {
   type    = list(string)
   default = ["172.20.0.0/16"]
+}
+
+## AWS SSM Session Manager access control
+variable "ssm_owner_tag" {
+  type        = string
+  default     = null
+  description = "Optional override for EC2 Owner tag value required by ssm:resourceTag/Owner (defaults to var.owner_email)"
+}
+
+variable "ssm_allowed_userid_pattern" {
+  type        = string
+  default     = null
+  description = "Optional override for aws:userid pattern allowed to assume the SSM login role (defaults to '*:<var.owner_email>')"
 }

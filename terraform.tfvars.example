@@ -1,0 +1,2 @@
+# Copy to terraform.tfvars and set your own email (terraform.tfvars is gitignored)
+owner_email = "your.name@example.com"

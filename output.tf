@@ -42,3 +42,26 @@ output "tidb_bastion_keypair_private_key" {
 output "nlb-endpoint" {
   value = module.nlb_internal_tidb.lb_dns_name
 }
+
+output "bastion_instance_id" {
+  description = "EC2 Instance ID of bastion for AWS SSM Session Manager"
+  value       = module.ec2_bastion.id
+}
+
+output "tidb_node_instance_ids" {
+  description = "Map of private IP to EC2 Instance ID for the 3 TiDB nodes"
+  value = {
+    for instance in module.ec2_internal_tidb :
+    instance.private_ip => instance.id
+  }
+}
+
+output "ssm_login_role_arn" {
+  description = "Owner-restricted IAM Role ARN for AWS SSM Session Manager login"
+  value       = aws_iam_role.ssm_login.arn
+}
+
+output "ssm_login_bastion_cmd" {
+  description = "Direct AWS SSM Session Manager command to log in to bastion"
+  value       = "aws ssm start-session --region ${var.aws_region} --target ${module.ec2_bastion.id}"
+}

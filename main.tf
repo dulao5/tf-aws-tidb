@@ -1,5 +1,9 @@
 locals {
-  ec2_tags = merge(var.tags, {
+  common_tags = merge(var.tags, {
+    "Owner" = var.owner_email
+  })
+
+  ec2_tags = merge(local.common_tags, {
     "auto-cleanup" = "exclude"
   })
 
@@ -34,7 +38,7 @@ module "vpc" {
   enable_dns_hostnames = true
   enable_dns_support   = true
 
-  tags = var.tags
+  tags = local.common_tags
 }
 
 module "security_group_bastion" {
@@ -49,7 +53,7 @@ module "security_group_bastion" {
   ingress_rules       = ["ssh-tcp"]
   egress_rules        = ["all-all"]
 
-  tags = var.tags
+  tags = local.common_tags
 }
 
 module "security_group_internal_tidb" {
@@ -78,7 +82,7 @@ module "security_group_internal_tidb" {
 
   egress_rules = ["all-all"]
 
-  tags = var.tags
+  tags = local.common_tags
 }
 
 module "security_group_internal_tidb_load_balancer" {
@@ -129,7 +133,7 @@ module "security_group_internal_tidb_load_balancer" {
 
   egress_rules = ["all-all"]
 
-  tags = var.tags
+  tags = local.common_tags
 }
 
 module "security_group_public_https" {
@@ -188,7 +192,8 @@ module "ec2_bastion" {
     }
   ]
 
-  key_name = module.key_pair_tidb_bastion.key_pair_name
+  key_name             = module.key_pair_tidb_bastion.key_pair_name
+  iam_instance_profile = aws_iam_instance_profile.ec2_ssm.name
 
   # user data: configure internal ssh key (including self ssh for tiup monitoring deploy), dirs, mysql client, and sysbench
   user_data = <<-EOF
@@ -243,6 +248,7 @@ module "ec2_internal_tidb" {
   ]
   associate_public_ip_address = false
   key_name                    = module.key_pair_tidb_internal.key_pair_name
+  iam_instance_profile        = aws_iam_instance_profile.ec2_ssm.name
 
   tags = local.ec2_tags
 
@@ -307,7 +313,7 @@ module "nlb_internal_tidb" {
   internal                         = true
   enable_cross_zone_load_balancing = true
 
-  tags = var.tags
+  tags = local.common_tags
 
   target_groups = [
     {
