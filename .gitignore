@@ -7,4 +7,7 @@
 *.tfstate.backup
 tiup-topology.yaml
 connect.sh
+connect-grafana.sh
+connect-tidash.sh
+.env
 .DS_Store

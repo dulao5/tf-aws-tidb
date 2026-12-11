@@ -31,9 +31,9 @@ module "vpc" {
   private_subnets = var.aws_private_subnets
   public_subnets  = var.aws_public_subnets
 
-  # TiDB instances located in private subnets typically have reduced need for external network access.
-  # Both "tiup cluster deploy" and "tiup check -apply" commands do not necessitate external network access.
-  enable_nat_gateway = false
+  # Single shared NAT Gateway for all private subnets (Bastion + 3 TiDB nodes, no public IPs).
+  enable_nat_gateway = true
+  single_nat_gateway = true
 
   enable_dns_hostnames = true
   enable_dns_support   = true
@@ -46,12 +46,10 @@ module "security_group_bastion" {
   version = "~> 4.0"
 
   name        = "${var.name_prefix}-bastion"
-  description = "bastion(tiup + monitoring + sysbench) security group (allow 22 port)"
+  description = "bastion(tiup + monitoring + sysbench) security group (SSM only, no inbound SSH)"
   vpc_id      = module.vpc.vpc_id
 
-  ingress_cidr_blocks = var.bastion_allow_ssh_from
-  ingress_rules       = ["ssh-tcp"]
-  egress_rules        = ["all-all"]
+  egress_rules = ["all-all"]
 
   tags = local.common_tags
 }
@@ -136,35 +134,19 @@ module "security_group_internal_tidb_load_balancer" {
   tags = local.common_tags
 }
 
-module "security_group_public_https" {
-  source = "terraform-aws-modules/security-group/aws//modules/https-443"
-
-  name        = "${var.name_prefix}-public-https"
-  description = "public https security group (allow 443 port)"
-  vpc_id      = module.vpc.vpc_id
-
-  ingress_cidr_blocks = ["0.0.0.0/0"]
-}
-
-# key pair settings
-
-module "key_pair_tidb_bastion" {
-  source = "terraform-aws-modules/key-pair/aws"
-
-  key_name           = "${var.name_prefix}-${var.aws_region}-bastion"
-  create_private_key = true
-}
+# key pair settings (only user-supplied public key for private TiDB VMs; no private key in tfstate)
 
 module "key_pair_tidb_internal" {
   source = "terraform-aws-modules/key-pair/aws"
 
   key_name           = "${var.name_prefix}-${var.aws_region}-internal"
-  create_private_key = true
+  create_private_key = false
+  public_key         = trimspace(file(var.private_vm_public_key_path))
 }
 
 # EC2 Module
 
-# bastion ec2 instance (tiup + monitoring_servers + grafana + alertmanager + sysbench)
+# bastion ec2 instance (private subnet, no public IP, SSM only, zero SSH keys stored on disk)
 module "ec2_bastion" {
   source = "terraform-aws-modules/ec2-instance/aws"
 
@@ -173,13 +155,14 @@ module "ec2_bastion" {
   ami               = var.ami_id
   instance_type     = var.bastion_instance_type
   availability_zone = var.aws_azs[0]
-  subnet_id         = element(module.vpc.public_subnets, 0)
+  subnet_id         = element(module.vpc.private_subnets, 0)
   vpc_security_group_ids = [
     module.security_group_bastion.security_group_id,
     module.security_group_internal_tidb.security_group_id,
     module.security_group_internal_tidb_load_balancer.security_group_id,
   ]
-  associate_public_ip_address = true
+  associate_public_ip_address = false
+  iam_instance_profile        = aws_iam_instance_profile.ec2_ssm.name
 
   tags = local.ec2_tags
 
@@ -192,27 +175,10 @@ module "ec2_bastion" {
     }
   ]
 
-  key_name             = module.key_pair_tidb_bastion.key_pair_name
-  iam_instance_profile = aws_iam_instance_profile.ec2_ssm.name
-
-  # user data: configure internal ssh key (including self ssh for tiup monitoring deploy), dirs, mysql client, and sysbench
+  # user data: no SSH keys stored on bastion; install mysql client, sysbench, and tiup
   user_data = <<-EOF
     #!/bin/bash
     set -euxo pipefail
-
-    mkdir -p /home/ec2-user/.ssh
-    cat << 'PRIVKEY' > /home/ec2-user/.ssh/id_rsa
-    ${module.key_pair_tidb_internal.private_key_openssh}
-    PRIVKEY
-    chmod 700 /home/ec2-user/.ssh
-    chmod 600 /home/ec2-user/.ssh/id_rsa
-
-    touch /home/ec2-user/.ssh/authorized_keys
-    if ! grep -qF "${module.key_pair_tidb_internal.public_key_openssh}" /home/ec2-user/.ssh/authorized_keys; then
-      echo "${module.key_pair_tidb_internal.public_key_openssh}" >> /home/ec2-user/.ssh/authorized_keys
-    fi
-    chmod 600 /home/ec2-user/.ssh/authorized_keys
-    chown -R ec2-user:ec2-user /home/ec2-user/.ssh
 
     mkdir -p /data /tidb-deploy
     chown -R ec2-user:ec2-user /data /tidb-deploy
@@ -228,10 +194,17 @@ module "ec2_bastion" {
       make install
       rm -rf /tmp/sysbench
     fi
+
+    su - ec2-user -c "curl --proto '=https' --tlsv1.2 -sSf https://tiup-mirrors.pingcap.com/install.sh | sh" || true
+
+    # Security cleanup: remove unused python3-lxml (CVE-2026-41066), any root/ec2-user static SSH keys, and cloud-init cached user-data
+    dnf remove -y python3-lxml || true
+    rm -rf /root/.ssh/authorized_keys /root/.ssh/id_* /home/ec2-user/.ssh/authorized_keys /home/ec2-user/.ssh/id_*
+    rm -rf /var/lib/cloud/instances/*/user-data* /var/lib/cloud/instances/*/scripts/* /var/lib/cloud/instance/user-data* /var/lib/cloud/instance/scripts/*
   EOF
 }
 
-# colocated tidb-node ec2 instances across 3 AZs (tiproxy + tidb + tikv + pd)
+# colocated tidb-node ec2 instances across 3 AZs (tiproxy + tidb + tikv + pd; no SSM, user pubkey SSH only)
 module "ec2_internal_tidb" {
   source = "terraform-aws-modules/ec2-instance/aws"
 
@@ -248,7 +221,6 @@ module "ec2_internal_tidb" {
   ]
   associate_public_ip_address = false
   key_name                    = module.key_pair_tidb_internal.key_pair_name
-  iam_instance_profile        = aws_iam_instance_profile.ec2_ssm.name
 
   tags = local.ec2_tags
 
@@ -296,6 +268,11 @@ module "ec2_internal_tidb" {
     fi
     mount -a
     chown -R ec2-user:ec2-user /data /tidb-deploy
+
+    # Security cleanup: remove unused python3-lxml (CVE-2026-41066), default AWS /root/.ssh/authorized_keys, and cloud-init cached user-data
+    dnf remove -y python3-lxml || true
+    rm -rf /root/.ssh/authorized_keys /root/.ssh/id_*
+    rm -rf /var/lib/cloud/instances/*/user-data* /var/lib/cloud/instances/*/scripts/* /var/lib/cloud/instance/user-data* /var/lib/cloud/instance/scripts/*
   EOF
 }
 
@@ -404,106 +381,6 @@ module "nlb_internal_tidb" {
   ]
 }
 
-# API Gateway for export Grafana dashboard
-module "api_gateway_grafana" {
-  source  = "terraform-aws-modules/apigateway-v2/aws"
-  version = "5.2.1"
-
-  name          = "${var.name_prefix}-api-gateway-grafana"
-  description   = "HTTP API Gateway with VPC links"
-  protocol_type = "HTTP"
-
-  cors_configuration = {
-    allow_headers = ["content-type", "x-amz-date", "authorization", "x-api-key", "x-amz-security-token", "x-amz-user-agent"]
-    allow_methods = ["*"]
-    allow_origins = ["*"]
-  }
-
-  create_domain_name = false
-
-  routes = {
-    "ANY /" = {
-      integration = {
-        connection_type = "VPC_LINK"
-        vpc_link_key    = "my-vpc"
-        uri             = module.nlb_internal_tidb.http_tcp_listener_arns[1]
-        type            = "HTTP_PROXY"
-        method          = "ANY"
-      }
-    },
-    "ANY /{proxy+}" = {
-      integration = {
-        connection_type = "VPC_LINK"
-        vpc_link_key    = "my-vpc"
-        uri             = module.nlb_internal_tidb.http_tcp_listener_arns[1]
-        type            = "HTTP_PROXY"
-        method          = "ANY"
-      }
-    },
-  }
-
-  vpc_links = {
-    my-vpc = {
-      name = "${var.name_prefix}-grafana-vpclink"
-      security_group_ids = [
-        module.security_group_public_https.security_group_id,
-        module.security_group_internal_tidb.security_group_id,
-      ]
-      subnet_ids = module.vpc.private_subnets
-    }
-  }
-}
-
-# API Gateway for export TiDB Dashboard
-module "api_gateway_tidash" {
-  source  = "terraform-aws-modules/apigateway-v2/aws"
-  version = "5.2.1"
-
-  name          = "${var.name_prefix}-api-gateway-tidash"
-  description   = "HTTP API Gateway with VPC links"
-  protocol_type = "HTTP"
-
-  cors_configuration = {
-    allow_headers = ["content-type", "x-amz-date", "authorization", "x-api-key", "x-amz-security-token", "x-amz-user-agent"]
-    allow_methods = ["*"]
-    allow_origins = ["*"]
-  }
-
-  create_domain_name = false
-
-  routes = {
-    "ANY /" = {
-      integration = {
-        connection_type = "VPC_LINK"
-        vpc_link_key    = "my-vpc"
-        uri             = module.nlb_internal_tidb.http_tcp_listener_arns[2]
-        type            = "HTTP_PROXY"
-        method          = "ANY"
-      }
-    },
-    "ANY /{proxy+}" = {
-      integration = {
-        connection_type = "VPC_LINK"
-        vpc_link_key    = "my-vpc"
-        uri             = module.nlb_internal_tidb.http_tcp_listener_arns[2]
-        type            = "HTTP_PROXY"
-        method          = "ANY"
-      }
-    },
-  }
-
-  vpc_links = {
-    my-vpc = {
-      name = "${var.name_prefix}-tidash-vpclink"
-      security_group_ids = [
-        module.security_group_public_https.security_group_id,
-        module.security_group_internal_tidb.security_group_id,
-      ]
-      subnet_ids = module.vpc.private_subnets
-    }
-  }
-}
-
 ## make tidb cluster config from template
 resource "local_file" "tidb_cluster_config" {
   content = templatefile("${path.module}/files/tiup-topology.yaml.tpl", {
@@ -516,36 +393,33 @@ resource "local_file" "tidb_cluster_config" {
 
 resource "local_file" "connect_script" {
   content = templatefile("${path.module}/files/connect.sh.tpl", {
-    bastion_public_ip = module.ec2_bastion.public_ip
-    nlb_internal_tidb = module.nlb_internal_tidb.lb_dns_name
+    aws_region                 = var.aws_region
+    bastion_instance_id        = module.ec2_bastion.id
+    nlb_internal_tidb          = module.nlb_internal_tidb.lb_dns_name
+    ssm_login_role_arn         = aws_iam_role.ssm_login.arn
+    private_vm_public_key_path = var.private_vm_public_key_path
   })
   filename        = "${path.module}/connect.sh"
   file_permission = "0755"
 }
 
-resource "null_resource" "bastion-inventory" {
-  depends_on = [resource.local_file.tidb_cluster_config]
+resource "local_file" "connect_grafana_script" {
+  content = templatefile("${path.module}/files/connect-grafana.sh.tpl", {
+    aws_region          = var.aws_region
+    bastion_instance_id = module.ec2_bastion.id
+    ssm_login_role_arn  = aws_iam_role.ssm_login.arn
+  })
+  filename        = "${path.module}/connect-grafana.sh"
+  file_permission = "0755"
+}
 
-  triggers = {
-    topology_sha256 = resource.local_file.tidb_cluster_config.content_sha256
-    bastion_id      = module.ec2_bastion.id
-  }
-
-  connection {
-    type        = "ssh"
-    user        = "ec2-user"
-    private_key = module.key_pair_tidb_bastion.private_key_openssh
-    host        = module.ec2_bastion.public_ip
-  }
-
-  provisioner "file" {
-    source      = resource.local_file.tidb_cluster_config.filename
-    destination = "/home/ec2-user/tiup-topology.yaml"
-  }
-
-  provisioner "remote-exec" {
-    inline = [
-      "curl --proto '=https' --tlsv1.2 -sSf https://tiup-mirrors.pingcap.com/install.sh | sh"
-    ]
-  }
+resource "local_file" "connect_tidash_script" {
+  content = templatefile("${path.module}/files/connect-tidash.sh.tpl", {
+    aws_region          = var.aws_region
+    bastion_instance_id = module.ec2_bastion.id
+    nlb_internal_tidb   = module.nlb_internal_tidb.lb_dns_name
+    ssm_login_role_arn  = aws_iam_role.ssm_login.arn
+  })
+  filename        = "${path.module}/connect-tidash.sh"
+  file_permission = "0755"
 }

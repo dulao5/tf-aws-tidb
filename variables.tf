@@ -110,10 +110,16 @@ variable "tags" {
   description = "The tags to be added to the resources (Owner is merged automatically from var.owner_email)"
 }
 
-## bastion allow ssh from
-variable "bastion_allow_ssh_from" {
-  type    = list(string)
-  default = ["0.0.0.0/0"]
+## private VM SSH public key file (user-managed, e.g. RSA-4096 with passphrase on local PC)
+variable "private_vm_public_key_path" {
+  type        = string
+  description = "Local path to the SSH public key file injected into private TiDB VMs (set in terraform.tfvars)"
+}
+
+variable "enable_ssh_agent_check" {
+  type        = bool
+  default     = true
+  description = "Verify local ssh-agent has var.private_vm_public_key_path loaded before terraform apply (required for ssh -A and TiUP --ssh=system)"
 }
 
 ## internal tidb lb allow from

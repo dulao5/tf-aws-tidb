@@ -7,13 +7,8 @@ output "tidb_nodes" {
   value       = join("\n", module.ec2_internal_tidb[*].private_ip)
 }
 
-output "bastion_ip" {
-  description = "Public IP of bastion (tiup + monitoring_servers + grafana + alertmanager + sysbench)"
-  value       = module.ec2_bastion.public_ip
-}
-
 output "bastion_private_ip" {
-  description = "Private IP of bastion (monitoring_servers host)"
+  description = "Private IP of bastion (no public IP; SSM only)"
   value       = module.ec2_bastion.private_ip
 }
 
@@ -23,20 +18,6 @@ output "monitor" {
 
 output "monitor-url" {
   value = module.ec2_bastion.private_dns
-}
-
-output "grafana_url" {
-  value = module.api_gateway_grafana.api_endpoint
-}
-
-output "tidash_url" {
-  value = "${module.api_gateway_tidash.api_endpoint}/dashboard/"
-}
-
-# tidb_bastion keypair private key
-output "tidb_bastion_keypair_private_key" {
-  value     = module.key_pair_tidb_bastion.private_key_openssh
-  sensitive = true
 }
 
 output "nlb-endpoint" {
@@ -62,6 +43,16 @@ output "ssm_login_role_arn" {
 }
 
 output "ssm_login_bastion_cmd" {
-  description = "Direct AWS SSM Session Manager command to log in to bastion"
-  value       = "aws ssm start-session --region ${var.aws_region} --target ${module.ec2_bastion.id}"
+  description = "AWS SSM Session Manager interactive login to bastion as ec2-user"
+  value       = "aws ssm start-session --region ${var.aws_region} --target ${module.ec2_bastion.id} --document-name AWS-StartInteractiveCommand --parameters 'command=sudo su - ec2-user'"
+}
+
+output "ssm_port_forward_grafana_cmd" {
+  description = "Forward Grafana (bastion:3000) to localhost:13000 via AWS SSM"
+  value       = "aws ssm start-session --region ${var.aws_region} --target ${module.ec2_bastion.id} --document-name AWS-StartPortForwardingSession --parameters '{\"portNumber\":[\"3000\"],\"localPortNumber\":[\"13000\"]}'"
+}
+
+output "ssm_port_forward_tidash_cmd" {
+  description = "Forward TiDB Dashboard (NLB:2379) to localhost:12379 via AWS SSM"
+  value       = "aws ssm start-session --region ${var.aws_region} --target ${module.ec2_bastion.id} --document-name AWS-StartPortForwardingSessionToRemoteHost --parameters '{\"host\":[\"${module.nlb_internal_tidb.lb_dns_name}\"],\"portNumber\":[\"2379\"],\"localPortNumber\":[\"12379\"]}'"
 }
