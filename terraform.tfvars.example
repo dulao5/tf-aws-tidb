@@ -1,0 +1,3 @@
+# Copy to terraform.tfvars and set your own values (terraform.tfvars is gitignored)
+owner_email                = "your.name@example.com"
+private_vm_public_key_path = "/path/to/your/id_rsa_private_vm.pub"
